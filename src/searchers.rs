@@ -6,6 +6,11 @@
 //!
 //! The child is named bare and found through `PATH`: a `./rg` or `/tmp/x/rg` is
 //! whatever file sits there, not a searcher.
+//!
+//! Only argv is checked. rg also reads options from the file RIPGREP_CONFIG_PATH
+//! names, where a `--pre` runs unchecked. That variable is the user's own: a
+//! `RIPGREP_CONFIG_PATH=… gf …` written by Claude does not match the allow rule,
+//! which matches past known-safe variables only, so it prompts.
 
 /// Commands that read files and print `path:line:` — the ones worth folding.
 pub const SEARCHERS: [&str; 7] = ["grep", "egrep", "fgrep", "rgrep", "ugrep", "ug", "rg"];

@@ -1,5 +1,10 @@
 //! Which git invocations provably only read. Fail-safe throughout: anything not
 //! recognized falls through to the normal permission prompt.
+//!
+//! `--exec-path`, `--git-dir` and `--work-tree` are passed over. `--exec-path`
+//! only moves where git finds a non-builtin subcommand, and every verb allowed
+//! here is a builtin (`git --list-cmds=builtins`): a verb that is not would let
+//! the command line choose the program it runs.
 
 use crate::checks::git_bypass::parse::{is_git, parse};
 use crate::checks::shell;
