@@ -13,8 +13,7 @@
 use std::ops::Range;
 use std::str::SplitWhitespace;
 
-/// Commands that read files and print `path:line:` — the ones worth folding.
-const SEARCHERS: [&str; 7] = ["grep", "egrep", "fgrep", "rgrep", "ugrep", "ug", "rg"];
+use crate::searchers::{SEARCHERS, child_is_a_search};
 
 /// Wrappers that take the real command as their arguments. `command` is
 /// deliberately absent: writing `command grep` is how a caller asks for the real
@@ -231,32 +230,13 @@ pub fn is_searcher(stage: &str) -> bool {
     command_word(stage).is_some_and(|w| SEARCHERS.contains(&w))
 }
 
-/// Search options that hand the searcher a program of its own — a preprocessor, a
-/// pager, an external command. An allow in front of one is an allow in front of
-/// whatever it names.
-const SEARCH_RUNS_A_PROGRAM: [&str; 5] = [
-    "--pre",
-    "--hostname-bin",
-    "--filter",
-    "--open-files-in-pager",
-    "--ext-cmd",
-];
-
-pub fn search_runs_a_program(word: &str) -> bool {
-    let name = word
-        .split('=')
-        .next()
-        .unwrap_or(word);
-    SEARCH_RUNS_A_PROGRAM.contains(&name) || word.starts_with("-O")
-}
-
 /// A search that prints its matches and does nothing else, so it adds no side
 /// effect to whatever feeds it.
 pub fn is_plain_search(stage: &str) -> bool {
     is_searcher(stage)
-        && !stage
-            .split_whitespace()
-            .any(search_runs_a_program)
+        && program_and_args(stage).is_some_and(|(program, args)| {
+            child_is_a_search(program, &args.collect::<Vec<_>>()).is_ok()
+        })
 }
 
 /// An `echo` labelling the output of the commands around it: it runs nothing and

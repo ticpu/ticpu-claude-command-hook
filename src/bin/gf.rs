@@ -23,6 +23,9 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
+#[path = "../searchers.rs"]
+mod searchers;
+
 const ESC: u8 = 0x1b;
 const HELP: &str = "\
 usage: gf [OPTION]... [GREP-ARG]...
@@ -616,6 +619,20 @@ fn pump(
     }
 }
 
+/// An argument that is not UTF-8 cannot be checked, so it is refused.
+fn may_run(cmd: &OsStr, args: &[OsString]) -> Result<(), String> {
+    let unreadable = || "an argument is not UTF-8".to_string();
+    let program = cmd
+        .to_str()
+        .ok_or_else(unreadable)?;
+    let args = args
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(unreadable)?;
+    searchers::child_is_a_search(program, &args)
+}
+
 fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(o)) => o,
@@ -643,6 +660,14 @@ fn main() -> ExitCode {
         .child_args
         .is_empty()
         && !opts.stdin;
+    if let Some(Err(why)) = run_child.then(|| may_run(&opts.cmd, &opts.child_args)) {
+        eprintln!(
+            "gf: refusing to run {}: {why}",
+            opts.cmd
+                .to_string_lossy()
+        );
+        return ExitCode::from(2);
+    }
     let mut child = if run_child {
         match Command::new(&opts.cmd)
             .args(&opts.child_args)

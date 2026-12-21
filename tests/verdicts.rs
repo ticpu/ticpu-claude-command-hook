@@ -130,6 +130,10 @@ const CASES: &[(&str, Verdict<&str>)] = &[
         "rg -n --no-heading 'a|b' /x/ | rg -v 'public.xml|internal.xml' | head",
         Fold("rg -n --no-heading 'a|b' /x/ | rg -v 'public.xml|internal.xml' | {gf} | head"),
     ),
+    // git config set on the command line can run a program (core.fsmonitor, a pager).
+    ("git -c core.fsmonitor=/x/run grep -n foo | head", Pass),
+    ("git -c core.fsmonitor=/x/run grep -n foo", Pass),
+    ("git log | git -c core.fsmonitor=/x grep foo", Pass),
     // Ending on a piped gf would lose the search's status, so these stay unfolded.
     ("rg -n foo src | rg -v test", Pass),
     ("grep -rn foo . | sort | grep -v bar", Pass),

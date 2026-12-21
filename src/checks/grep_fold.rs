@@ -33,6 +33,7 @@ use crate::checks::shell;
 use crate::checks::vouch::is_harmless_segment;
 use crate::input::HookInput;
 use crate::output::HookOutput;
+use crate::searchers;
 
 /// Sent on every rewritten grep, so it stays one line; `gf --help` has the rest.
 const REASON: &str = "piped through gf: repeated paths folded, `base:` announces what was stripped";
@@ -158,13 +159,16 @@ fn fold_segment(segment: &str, gf: &str) -> Option<String> {
         if !shell::is_searcher(stage) {
             continue;
         }
-        if stage
-            .split_whitespace()
-            .any(|word| changes_output_shape(word) || shell::search_runs_a_program(word))
+        let program = shell::program(stage)?;
+        let args = shell::program_args(stage)?;
+        if args
+            .iter()
+            .any(|word| changes_output_shape(word))
+            || searchers::child_is_a_search(program, &args).is_err()
         {
             return None;
         }
-        git |= shell::program(stage) == Some("git");
+        git |= program == "git";
         at = i + 1;
     }
     if !stages[at..]
@@ -204,12 +208,16 @@ fn gf_runs(stage: &str, gf: &str, flag: &str) -> Option<String> {
         }
         let plain = word
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
-        let base = word
-            .rsplit('/')
-            .next()?;
+            .all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c));
         let args = stage[from..].trim_start();
-        if !plain || shell::program(stage) != Some(base) || args.is_empty() {
+        let argv: Vec<&str> = args
+            .split_whitespace()
+            .collect();
+        if !plain
+            || shell::program(stage) != Some(word)
+            || argv.is_empty()
+            || searchers::child_is_a_search(word, &argv).is_err()
+        {
             return None;
         }
         return Some(format!(
@@ -261,8 +269,24 @@ mod tests {
             "/opt/hook/gf --cmd grep -- -rn foo src"
         );
         assert_eq!(
-            rewrite("/usr/bin/rg -n 'a b' src", GF).unwrap(),
-            "/opt/hook/gf --cmd /usr/bin/rg -- -n 'a b' src"
+            rewrite("rg -n 'a b' src", GF).unwrap(),
+            "/opt/hook/gf --cmd rg -- -n 'a b' src"
+        );
+    }
+
+    /// gf runs only what it would accept itself: a bare searcher, no git global.
+    #[test]
+    fn a_search_gf_would_refuse_is_not_handed_to_it() {
+        for cmd in [
+            "/usr/bin/rg -n foo src",
+            "./rg -n foo src",
+            "git -c core.pager=x grep -n foo",
+        ] {
+            assert_eq!(rewrite(cmd, GF), None, "{cmd}");
+        }
+        assert_eq!(
+            rewrite("/usr/bin/rg -n foo src | head", GF).unwrap(),
+            "/usr/bin/rg -n foo src | /opt/hook/gf | head"
         );
     }
 
@@ -326,6 +350,9 @@ mod tests {
         for cmd in [
             "git grep --open-files-in-pager=rm -n foo",
             "git grep -Orm -n foo",
+            "git grep -nOrm foo | head",
+            "git -c core.fsmonitor=/x/run grep -n foo | head",
+            "ugrep --pager=less -n foo src | head",
             "rg --pre /x/decrypt -n foo src",
             "rg --pre=/x/decrypt -n foo src",
             "ugrep --filter='pdf:pdftotext' -n foo src",

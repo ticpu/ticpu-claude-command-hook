@@ -18,6 +18,7 @@ mod input;
 mod install;
 mod output;
 mod rules;
+mod searchers;
 
 use input::HookInput;
 
