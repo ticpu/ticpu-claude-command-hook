@@ -56,7 +56,7 @@ pub fn check(input: &HookInput) -> Option<HookOutput> {
 
 /// `gf` ships beside this binary in a checkout; the .deb keeps it out of `PATH`,
 /// two letters being a name to leave to whoever claims it first.
-fn gf_path() -> Option<PathBuf> {
+pub(crate) fn gf_path() -> Option<PathBuf> {
     let exe = std::env::current_exe()
         .inspect_err(|e| eprintln!("hook: cannot locate own path, skipping gf rewrite: {e}"))
         .ok()?;
@@ -73,7 +73,7 @@ fn gf_path() -> Option<PathBuf> {
 
 const PACKAGED_GF: &str = "libexec/ticpu-claude-command-hook/gf";
 
-fn gf_candidates(exe: &Path) -> Vec<PathBuf> {
+pub(crate) fn gf_candidates(exe: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = exe.parent() {
         candidates.push(dir.join("gf"));

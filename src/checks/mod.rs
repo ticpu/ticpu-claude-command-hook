@@ -25,7 +25,7 @@ mod forge_write;
 mod git_bypass;
 mod glab_read_only;
 mod glab_skill;
-mod grep_fold;
+pub(crate) mod grep_fold;
 mod idle_burn;
 mod literal_assignment;
 /// Path resolution every check needs, not git's alone.

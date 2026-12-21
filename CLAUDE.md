@@ -73,7 +73,8 @@ changing a check — and `gf` must stay beside it, which `cargo build` handles.
 
 `ticpu-claude-command-hook install` writes those entries itself, matching by binary name so
 a re-run after moving the checkout re-points the old entry instead of adding a second one.
-It is also the only place the matchers are stated, so a new event or tool in `dispatch`
+It also adds `Bash(<gf> *)` to `permissions.allow`, which makes `child_is_a_search` in
+`src/searchers.rs` the only gate on what gf runs. It is also the only place the matchers are stated, so a new event or tool in `dispatch`
 needs `ENTRIES` in `src/install.rs` widened to match. It prints the `@` line importing
 `docs/allowed-commands.md`, which `make release` regenerates from `src/rules.rs` — a
 `CLAUDE.md` importing that file must never lag the binary deciding the allows. That text is

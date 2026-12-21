@@ -5,12 +5,21 @@
 //! path is this binary's, so a moved or renamed checkout re-points instead of leaving a
 //! second entry running a stale build. `uninstall` reads the same name the same way, so
 //! it takes out the entry a checkout that has since moved left behind.
+//!
+//! It also allows the sibling `gf` in `permissions.allow`: in plan mode a hook's allow
+//! does not cover a call that is not read-only, so the rewritten search would prompt.
+//! gf refuses anything but a search, which is what makes allowing all of it safe. A
+//! stale gf rule is ours only when its gf sits beside a hook entry of ours, so a
+//! user's own rule for some other gf is never touched.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+
+use crate::checks::grep_fold::{gf_candidates, gf_path};
 
 /// The events this binary answers, with the tools `checks::dispatch` routes for each.
 /// A matcher wider than dispatch spawns a process per unrelated tool call.
@@ -25,7 +34,8 @@ pub fn run() -> Result<()> {
     let settings = settings_path()?;
     let (before, mut root) = load(&settings)?;
 
-    let replaced = merge(&mut root, &binary.to_string_lossy())?;
+    let gf = gf_path();
+    let replaced = merge(&mut root, &binary.to_string_lossy(), gf.as_deref())?;
 
     let mut text = serde_json::to_string_pretty(&root).context("serializing settings")?;
     text.push('\n');
@@ -38,6 +48,10 @@ pub fn run() -> Result<()> {
 
     for (event, matcher) in ENTRIES {
         println!("{event} {matcher} -> {}", binary.display());
+    }
+    match &gf {
+        Some(gf) => println!("permissions.allow {}", gf_rule(gf)),
+        None => println!("no gf beside this binary: searches are not folded"),
     }
     for stale in replaced {
         println!("replaced stale entry: {stale}");
@@ -114,7 +128,7 @@ fn settings_path() -> Result<PathBuf> {
 /// Adds this binary's entry to each event it answers, dropping any entry that already
 /// runs a binary of this name. Returns the commands dropped. Every other hook — and
 /// every other setting — is left as it stands, so this is safe over a live config.
-fn merge(root: &mut Value, binary: &str) -> Result<Vec<String>> {
+fn merge(root: &mut Value, binary: &str, gf: Option<&Path>) -> Result<Vec<String>> {
     let name = binary_name(binary)?;
     let hooks = hooks_object(root)?;
 
@@ -133,7 +147,73 @@ fn merge(root: &mut Value, binary: &str) -> Result<Vec<String>> {
         groups.retain(|group| !runs_nothing(group));
         groups.push(entry(matcher, binary));
     }
+
+    let mut ours = replaced.clone();
+    ours.push(binary.to_string());
+    replaced.extend(prune_gf_rules(root, &ours)?);
+    if let Some(gf) = gf {
+        allow_list(root)?.push(json!(gf_rule(gf)));
+    }
+    drop_empty_permissions(root);
     Ok(replaced)
+}
+
+fn gf_rule(gf: &Path) -> String {
+    format!("Bash({} *)", gf.display())
+}
+
+/// Takes out every allow rule naming a gf beside one of `binaries`, returning them.
+fn prune_gf_rules(root: &mut Value, binaries: &[String]) -> Result<Vec<String>> {
+    let ours: HashSet<String> = binaries
+        .iter()
+        .flat_map(|binary| gf_candidates(Path::new(binary)))
+        .map(|gf| gf_rule(&gf))
+        .collect();
+    let mut removed = Vec::new();
+    allow_list(root)?.retain(|rule| match rule.as_str() {
+        Some(rule) if ours.contains(rule) => {
+            removed.push(rule.to_string());
+            false
+        }
+        _ => true,
+    });
+    Ok(removed)
+}
+
+fn allow_list(root: &mut Value) -> Result<&mut Vec<Value>> {
+    root.as_object_mut()
+        .context("settings.json is not a JSON object")?
+        .entry("permissions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("settings.json `permissions` is not a JSON object")?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("settings.json `permissions.allow` is not an array")
+}
+
+/// `permissions.allow` or `permissions` left empty by `strip` are its own leftovers.
+fn drop_empty_permissions(root: &mut Value) {
+    let Some(root) = root.as_object_mut() else {
+        return;
+    };
+    let Some(permissions) = root
+        .get_mut("permissions")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if permissions
+        .get("allow")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        permissions.remove("allow");
+    }
+    if permissions.is_empty() {
+        root.remove("permissions");
+    }
 }
 
 /// Takes this binary out of every event it is named under, not only the ones `ENTRIES`
@@ -165,6 +245,18 @@ fn strip(root: &mut Value, binary: &str) -> Result<Vec<(String, String)>> {
             .as_array()
             .is_some_and(Vec::is_empty)
     });
+
+    let mut ours: Vec<String> = removed
+        .iter()
+        .map(|(_, command)| command.clone())
+        .collect();
+    ours.push(binary.to_string());
+    removed.extend(
+        prune_gf_rules(root, &ours)?
+            .into_iter()
+            .map(|rule| ("permissions.allow".to_string(), rule)),
+    );
+    drop_empty_permissions(root);
     Ok(removed)
 }
 
@@ -263,7 +355,12 @@ mod tests {
     #[test]
     fn writes_both_events_into_an_empty_config() {
         let mut root = json!({});
-        let replaced = merge(&mut root, "/opt/hook/ticpu-claude-command-hook").unwrap();
+        let replaced = merge(
+            &mut root,
+            "/opt/hook/ticpu-claude-command-hook",
+            Some(Path::new("/opt/hook/gf")),
+        )
+        .unwrap();
 
         assert!(replaced.is_empty());
         for (event, matcher) in ENTRIES {
@@ -286,7 +383,12 @@ mod tests {
                 }],
             },
         });
-        let replaced = merge(&mut root, "/new/ticpu-claude-command-hook").unwrap();
+        let replaced = merge(
+            &mut root,
+            "/new/ticpu-claude-command-hook",
+            Some(Path::new("/new/gf")),
+        )
+        .unwrap();
 
         assert_eq!(replaced, ["/old/ticpu-claude-command-hook"]);
         assert_eq!(
@@ -310,7 +412,12 @@ mod tests {
                 "Stop": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/chime" }] }],
             },
         });
-        merge(&mut root, "/new/ticpu-claude-command-hook").unwrap();
+        merge(
+            &mut root,
+            "/new/ticpu-claude-command-hook",
+            Some(Path::new("/new/gf")),
+        )
+        .unwrap();
 
         assert_eq!(root["model"], "opus");
         assert_eq!(
@@ -354,10 +461,15 @@ mod tests {
     #[test]
     fn uninstall_undoes_install() {
         let mut root = json!({ "model": "opus" });
-        merge(&mut root, "/opt/hook/ticpu-claude-command-hook").unwrap();
+        merge(
+            &mut root,
+            "/opt/hook/ticpu-claude-command-hook",
+            Some(Path::new("/opt/hook/gf")),
+        )
+        .unwrap();
         let removed = strip(&mut root, "/opt/hook/ticpu-claude-command-hook").unwrap();
 
-        assert_eq!(removed.len(), ENTRIES.len());
+        assert_eq!(removed.len(), ENTRIES.len() + 1);
         assert_eq!(root, json!({ "model": "opus", "hooks": {} }));
     }
 
@@ -383,10 +495,86 @@ mod tests {
     #[test]
     fn a_second_install_changes_nothing() {
         let mut once = json!({});
-        merge(&mut once, "/opt/hook/ticpu-claude-command-hook").unwrap();
+        merge(
+            &mut once,
+            "/opt/hook/ticpu-claude-command-hook",
+            Some(Path::new("/opt/hook/gf")),
+        )
+        .unwrap();
         let mut twice = once.clone();
-        merge(&mut twice, "/opt/hook/ticpu-claude-command-hook").unwrap();
+        merge(
+            &mut twice,
+            "/opt/hook/ticpu-claude-command-hook",
+            Some(Path::new("/opt/hook/gf")),
+        )
+        .unwrap();
 
         assert_eq!(once, twice);
+    }
+
+    const HOOK: &str = "/new/ticpu-claude-command-hook";
+
+    fn allow(root: &Value) -> Vec<&str> {
+        root["permissions"]["allow"]
+            .as_array()
+            .map(|rules| {
+                rules
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn install_allows_the_sibling_gf() {
+        let mut root = json!({ "permissions": { "allow": ["Bash(ls *)"] } });
+        merge(&mut root, HOOK, Some(Path::new("/new/gf"))).unwrap();
+
+        assert_eq!(allow(&root), ["Bash(ls *)", "Bash(/new/gf *)"]);
+    }
+
+    /// The gf rule of a checkout that moved goes with its hook entry; a gf that is
+    /// not beside one of ours is someone else's.
+    #[test]
+    fn a_stale_gf_rule_is_replaced_and_a_foreign_one_kept() {
+        let mut root = json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "/old/ticpu-claude-command-hook" }],
+                }],
+            },
+            "permissions": { "allow": ["Bash(/old/gf *)", "Bash(/usr/local/bin/gf *)"] },
+        });
+        let replaced = merge(&mut root, HOOK, Some(Path::new("/new/gf"))).unwrap();
+
+        assert!(replaced.contains(&"Bash(/old/gf *)".to_string()));
+        assert_eq!(
+            allow(&root),
+            ["Bash(/usr/local/bin/gf *)", "Bash(/new/gf *)"]
+        );
+    }
+
+    #[test]
+    fn uninstall_takes_the_gf_rule_and_keeps_the_rest() {
+        let mut root = json!({ "permissions": { "allow": ["Bash(ls *)"], "deny": [] } });
+        merge(&mut root, HOOK, Some(Path::new("/new/gf"))).unwrap();
+        let removed = strip(&mut root, HOOK).unwrap();
+
+        assert!(removed.contains(&(
+            "permissions.allow".to_string(),
+            "Bash(/new/gf *)".to_string()
+        )));
+        assert_eq!(allow(&root), ["Bash(ls *)"]);
+        assert_eq!(root["permissions"]["deny"], json!([]));
+    }
+
+    #[test]
+    fn no_gf_leaves_no_permissions_behind() {
+        let mut root = json!({});
+        merge(&mut root, HOOK, None).unwrap();
+
+        assert_eq!(root.get("permissions"), None);
     }
 }
