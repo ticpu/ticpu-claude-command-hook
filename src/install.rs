@@ -155,6 +155,8 @@ fn merge(root: &mut Value, binary: &str, gf: Option<&Path>) -> Result<Vec<String
         allow_list(root)?.push(json!(gf_rule(gf)));
     }
     drop_empty_permissions(root);
+    let mut seen = HashSet::new();
+    replaced.retain(|command| seen.insert(command.clone()));
     Ok(replaced)
 }
 
@@ -513,6 +515,16 @@ mod tests {
     }
 
     const HOOK: &str = "/new/ticpu-claude-command-hook";
+
+    /// One checkout installed under every event is one stale path, reported once.
+    #[test]
+    fn a_stale_path_is_reported_once() {
+        let mut root = json!({});
+        merge(&mut root, "/old/ticpu-claude-command-hook", None).unwrap();
+        let replaced = merge(&mut root, HOOK, None).unwrap();
+
+        assert_eq!(replaced, ["/old/ticpu-claude-command-hook"]);
+    }
 
     fn allow(root: &Value) -> Vec<&str> {
         root["permissions"]["allow"]
