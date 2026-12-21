@@ -82,17 +82,19 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     ),
     (
         "grep -rn \"enum C911pVariable\" -A 60 /x/variables.rs | head -80; ls /x/",
-        Fold("grep -rn \"enum C911pVariable\" -A 60 /x/variables.rs | {gf} | head -80 ; ls /x/"),
+        Fold(
+            "{gf} --cmd grep -- -rn \"enum C911pVariable\" -A 60 /x/variables.rs | head -80 ; ls /x/",
+        ),
     ),
     (
         "cd /x && grep -rn foo .",
-        Fold("cd /x && { grep -rn foo . | {gf}; (exit ${PIPESTATUS[0]}); }"),
+        Fold("cd /x && {gf} --cmd grep -- -rn foo ."),
     ),
     (
         "grep -rn a x; grep -rn b y",
         Fold(
-            "{ grep -rn a x | {gf}; (exit ${PIPESTATUS[0]}); } ; \
-             { grep -rn b y | {gf}; (exit ${PIPESTATUS[0]}); }",
+            "{gf} --cmd grep -- -rn a x ; \
+             {gf} --cmd grep -- -rn b y",
         ),
     ),
     // A rewrite carries an allow for the whole call, so a segment the fold cannot
@@ -104,15 +106,15 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     // A read-only utility alongside is vouched for, so that chain still folds.
     (
         "ls -l /x; grep -rn bar src",
-        Fold("ls -l /x ; { grep -rn bar src | {gf}; (exit ${PIPESTATUS[0]}); }"),
+        Fold("ls -l /x ; {gf} --cmd grep -- -rn bar src"),
     ),
     (
         "rg -n X --type py | cut -c1-200; test -f docs/a.md && echo HAS",
-        Fold("rg -n X --type py | {gf} | cut -c1-200 ; test -f docs/a.md && echo HAS"),
+        Fold("{gf} --cmd rg -- -n X --type py | cut -c1-200 ; test -f docs/a.md && echo HAS"),
     ),
     (
         "[ -d /x ] && grep -rn foo /x",
-        Fold("[ -d /x ] && { grep -rn foo /x | {gf}; (exit ${PIPESTATUS[0]}); }"),
+        Fold("[ -d /x ] && {gf} --cmd grep -- -rn foo /x"),
     ),
     // Naming a long path once and reusing it: refused, the value being one that can
     // be written where it is used.
@@ -128,11 +130,15 @@ const CASES: &[(&str, Verdict<&str>)] = &[
         "rg -n --no-heading 'a|b' /x/ | rg -v 'public.xml|internal.xml' | head",
         Fold("rg -n --no-heading 'a|b' /x/ | rg -v 'public.xml|internal.xml' | {gf} | head"),
     ),
+    // Ending on a piped gf would lose the search's status, so these stay unfolded.
+    ("rg -n foo src | rg -v test", Pass),
+    ("grep -rn foo . | sort | grep -v bar", Pass),
+    ("nice rg -n foo src", Pass),
     // A sort reorders lines, so gf goes after it rather than before.
     (
         "rg -n -s 'a' x/ | head -20; echo ---; rg -n -o 'b' /x | sort -u -t: -k3 | head -20",
         Fold(
-            "rg -n -s 'a' x/ | {gf} | head -20 ; echo --- ; \
+            "{gf} --cmd rg -- -n -s 'a' x/ | head -20 ; echo --- ; \
              rg -n -o 'b' /x | sort -u -t: -k3 | {gf} | head -20",
         ),
     ),
@@ -140,7 +146,7 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     // Merged stderr is not a stdout redirect, so the fold still applies.
     (
         "ls /x/; grep -rn \"a\\|b\" /x/f.xml 2>&1 | head",
-        Fold("ls /x/ ; grep -rn \"a\\|b\" /x/f.xml 2>&1 | {gf} | head"),
+        Fold("ls /x/ ; {gf} --cmd grep -- -rn \"a\\|b\" /x/f.xml 2>&1 | head"),
     ),
     ("grep -rn foo src 2>/dev/null", Deny),
     // rg's -r is --replace: every shape of it rewrites the output instead of recursing.
@@ -148,14 +154,11 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     ("rg -nrl foo src", Deny),
     ("rg -r foo src", Deny),
     ("rg -r -n foo src", Deny),
-    (
-        "rg -n foo src",
-        Fold("rg -n foo src | {gf}; (exit ${PIPESTATUS[0]})"),
-    ),
+    ("rg -n foo src", Fold("{gf} --cmd rg -- -n foo src")),
     // rg's -h is --help: it prints usage and exits 0, so the search never happens.
     ("rg -ohN '\\-j \\+?\\w+' .", Deny),
     ("cd /x/firewall.d && rg -oh 'foo' . | sort | uniq -c", Deny),
-    ("rg -h", Fold("rg -h | {gf}; (exit ${PIPESTATUS[0]})")),
+    ("rg -h", Fold("{gf} --cmd rg -- -h")),
     // A filtering search numbering the piped stream, which is not any file's lines.
     ("rg -n foo src | rg -n bar | head -30", Deny),
     (
@@ -164,7 +167,7 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     ),
     (
         "rg -n foo src | cut -c1-250 | head -30",
-        Fold("rg -n foo src | {gf} | cut -c1-250 | head -30"),
+        Fold("{gf} --cmd rg -- -n foo src | cut -c1-250 | head -30"),
     ),
     ("rg -n foo src | cut -d: -f1 | head", Pass),
     // Redirecting stdout keeps the fold off: the file must get the raw output.
@@ -193,7 +196,7 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     ("C=/x; ls $C/src; grep -rn foo $C/src | head", Deny),
     (
         "A=1 B=2; grep -rn foo src",
-        Fold("A=1 B=2 ; { grep -rn foo src | {gf}; (exit ${PIPESTATUS[0]}); }"),
+        Fold("A=1 B=2 ; {gf} --cmd grep -- -rn foo src"),
     ),
     // `command grep` is the opt-out, even chained or with stderr dropped.
     ("ls -ld /x; command grep -c foo /y", Pass),
@@ -375,7 +378,7 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     // and an `-e` makes every positional a file rather than a script to check.
     (
         "sed -n 210,225p a.css; grep -rn x .",
-        Fold("sed -n 210,225p a.css ; { grep -rn x . | {gf}; (exit ${PIPESTATUS[0]}); }"),
+        Fold("sed -n 210,225p a.css ; {gf} --cmd grep -- -rn x ."),
     ),
     ("sed -n 1p -e 'w out' a.css; grep -rn x .", Pass),
     ("sed -n 's/a/b/w out' a.css; grep -rn x .", Pass),
@@ -465,7 +468,7 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     // A read-only git still reaches the fold, so the allow runs after grep_fold.
     (
         "cd /x && git grep -n foo",
-        Fold("cd /x && { git grep -n foo | {gf} --git; (exit ${PIPESTATUS[0]}); }"),
+        Fold("cd /x && {gf} --git --cmd git -- grep -n foo"),
     ),
     // A credential file: refused where the shell prints it, prompted where the
     // value is captured. Spelled with `$HOME`/`~` so no row turns on this box
@@ -531,7 +534,7 @@ const SUBDIR_CASES: &[(&str, Verdict<&str>)] = &[
         Fold(concat!(
             "cd ",
             env!("CARGO_MANIFEST_DIR"),
-            " && { grep -n name Cargo.toml | {gf}; (exit ${PIPESTATUS[0]}); }",
+            " && {gf} --cmd grep -- -n name Cargo.toml",
             " && git check-ignore -v Cargo.lock || echo missing"
         )),
     ),

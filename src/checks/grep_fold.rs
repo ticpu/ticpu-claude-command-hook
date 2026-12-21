@@ -1,4 +1,4 @@
-//! Rewrites searches to pipe through the sibling `gf`, per chain segment, so a
+//! Rewrites searches to fold through the sibling `gf`, per chain segment, so a
 //! chained or `cd`-prefixed grep still folds.
 //!
 //! `gf` lands after the *last* search stage: a later `grep`/`rg` filters lines,
@@ -6,8 +6,14 @@
 //! too, since reordering folded output would part a line from the path above
 //! it, while gf after them still sees whole lines. Everything past that point
 //! must only display, a path-consuming `xargs` or `awk` getting truncated paths
-//! otherwise. When gf ends the pipeline it would swallow the search's exit
-//! status, so `PIPESTATUS` puts it back, brace-grouped to stay with its segment.
+//! otherwise.
+//!
+//! A search standing first runs under gf (`gf --cmd rg -- …`), which exits with
+//! the search's status. Piped into a gf that ends the pipeline, that status
+//! would be lost, and recovering it with `${PIPESTATUS[N]}` makes Claude Code
+//! prompt despite the hook's allow ("A variable in braces in this command can't
+//! be checked before it runs"). So a pipeline that would end on a piped gf,
+//! one whose last search is not its first stage, is not folded.
 //!
 //! Not folded: a segment whose flags change the output shape gf parses, one that
 //! runs a program of its own (`--pre`, `git grep -O`), one that redirects stdout.
@@ -90,7 +96,6 @@ fn gf_candidates(exe: &Path) -> Vec<PathBuf> {
 /// permission.
 fn rewrite(command: &str, gf: &str, cwd: &str) -> Option<String> {
     let parts = shell::chain_parts(command)?;
-    let chained = parts.len() > 1;
     let segments: Vec<&str> = parts
         .iter()
         .map(|(segment, _)| *segment)
@@ -98,7 +103,7 @@ fn rewrite(command: &str, gf: &str, cwd: &str) -> Option<String> {
     let here = dirs(&segments, cwd);
     let folds: Vec<Option<String>> = segments
         .iter()
-        .map(|segment| fold_segment(segment, gf, chained))
+        .map(|segment| fold_segment(segment, gf))
         .collect();
 
     if !segments
@@ -132,7 +137,7 @@ fn rewrite(command: &str, gf: &str, cwd: &str) -> Option<String> {
     folded.then_some(out)
 }
 
-fn fold_segment(segment: &str, gf: &str, chained: bool) -> Option<String> {
+fn fold_segment(segment: &str, gf: &str) -> Option<String> {
     if !shell::is_search(segment) || shell::redirects_stdout(segment) {
         return None;
     }
@@ -171,19 +176,48 @@ fn fold_segment(segment: &str, gf: &str, chained: bool) -> Option<String> {
 
     // A `git grep <rev>` path names no file on disk; `--git` lets gf check it in git.
     let flag = if git { " --git" } else { "" };
-    let piped = format!("{} | {gf}{flag}", stages[..at].join(" | "));
+    let head = match (at == 1)
+        .then(|| gf_runs(stages[0], gf, flag))
+        .flatten()
+    {
+        Some(run) => run,
+        // Piped, gf would hand back its own status instead of the search's.
+        None if at == 0 || at == stages.len() => return None,
+        None => format!("{} | {gf}{flag}", stages[..at].join(" | ")),
+    };
     if at < stages.len() {
-        return Some(format!("{piped} | {}", stages[at..].join(" | ")));
+        return Some(format!("{head} | {}", stages[at..].join(" | ")));
     }
-    // Ending on gf would hand it the search's exit status, hiding "no match" and
-    // its errors; PIPESTATUS puts it back. The braces keep that recovered status
-    // attached to this segment alone inside a chain.
-    let status = format!("; (exit ${{PIPESTATUS[{}]}})", at - 1);
-    Some(if chained {
-        format!("{{ {piped}{status}; }}")
-    } else {
-        piped + &status
-    })
+    Some(head)
+}
+
+/// `grep -rn foo src` as `gf --cmd grep -- -rn foo src`: gf runs the search and
+/// exits with its status. `None` when the stage does not open on the searcher.
+fn gf_runs(stage: &str, gf: &str, flag: &str) -> Option<String> {
+    let stage = stage.trim();
+    let mut from = 0;
+    for word in stage.split_whitespace() {
+        let start = from + stage[from..].find(word)?;
+        from = start + word.len();
+        if word.contains('=') && !word.starts_with('-') {
+            continue;
+        }
+        let plain = word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
+        let base = word
+            .rsplit('/')
+            .next()?;
+        let args = stage[from..].trim_start();
+        if !plain || shell::program(stage) != Some(base) || args.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "{}{gf}{flag} --cmd {word} -- {args}",
+            &stage[..start]
+        ));
+    }
+    None
 }
 
 /// `-q` prints nothing and `-Z`/`-z` swap the line and field separators gf keys
@@ -221,37 +255,64 @@ mod tests {
     }
 
     #[test]
-    fn sole_grep_keeps_its_exit_status() {
+    fn sole_grep_runs_under_gf() {
         assert_eq!(
             rewrite("grep -rn foo src", GF).unwrap(),
-            "grep -rn foo src | /opt/hook/gf; (exit ${PIPESTATUS[0]})"
+            "/opt/hook/gf --cmd grep -- -rn foo src"
+        );
+        assert_eq!(
+            rewrite("/usr/bin/rg -n 'a b' src", GF).unwrap(),
+            "/opt/hook/gf --cmd /usr/bin/rg -- -n 'a b' src"
         );
     }
 
     #[test]
-    fn gf_goes_before_the_pager() {
+    fn gf_runs_the_search_ahead_of_the_pager() {
         assert_eq!(
             rewrite("grep -rn foo src | head -20", GF).unwrap(),
-            "grep -rn foo src | /opt/hook/gf | head -20"
+            "/opt/hook/gf --cmd grep -- -rn foo src | head -20"
         );
+    }
+
+    /// gf can only run a stage that opens on the searcher; behind a wrapper it is
+    /// piped, and where it would then end the pipeline nothing is folded.
+    #[test]
+    fn a_wrapped_search_is_piped_or_left_alone() {
+        assert_eq!(
+            rewrite("nice rg -n foo src | head", GF).unwrap(),
+            "nice rg -n foo src | /opt/hook/gf | head"
+        );
+        assert_eq!(rewrite("nice rg -n foo src", GF), None);
+    }
+
+    /// Claude Code prompts on a braced variable even next to the hook's allow.
+    #[test]
+    fn no_rewrite_needs_pipestatus() {
+        for cmd in [
+            "grep -rn foo src",
+            "cd /x && grep -rn foo .",
+            "grep -rn a x; grep -rn b y",
+            "rg -n foo src | rg -v test",
+            "rg -n foo src | head -100 | grep -v bar",
+            "grep -rn foo . | sort | uniq -d",
+            "git grep -n foo",
+        ] {
+            if let Some(out) = rewrite(cmd, GF) {
+                assert!(!out.contains("PIPESTATUS"), "{cmd} -> {out}");
+            }
+        }
     }
 
     /// A later search filters lines, and its pattern can match the path prefix gf
     /// strips — so gf lands after it, not before.
     #[test]
     fn gf_goes_after_a_filtering_search() {
-        assert_eq!(
-            rewrite("rg -n foo src | rg -v test", GF).unwrap(),
-            "rg -n foo src | rg -v test | /opt/hook/gf; (exit ${PIPESTATUS[1]})"
-        );
+        assert_eq!(rewrite("rg -n foo src | rg -v test", GF), None);
         assert_eq!(
             rewrite("rg -n foo src | rg -v 'a.xml|b.xml' | head", GF).unwrap(),
             "rg -n foo src | rg -v 'a.xml|b.xml' | /opt/hook/gf | head"
         );
-        assert_eq!(
-            rewrite("rg -n foo src | head -100 | grep -v bar", GF).unwrap(),
-            "rg -n foo src | head -100 | grep -v bar | /opt/hook/gf; (exit ${PIPESTATUS[2]})"
-        );
+        assert_eq!(rewrite("rg -n foo src | head -100 | grep -v bar", GF), None);
     }
 
     #[test]
@@ -285,11 +346,11 @@ mod tests {
     fn git_grep_asks_gf_for_git_mode() {
         assert_eq!(
             rewrite("git grep -n foo FETCH_HEAD -- src | head", GF).unwrap(),
-            "git grep -n foo FETCH_HEAD -- src | /opt/hook/gf --git | head"
+            "/opt/hook/gf --git --cmd git -- grep -n foo FETCH_HEAD -- src | head"
         );
         assert_eq!(
-            rewrite("rg -n foo src | grep -v bar", GF).unwrap(),
-            "rg -n foo src | grep -v bar | /opt/hook/gf; (exit ${PIPESTATUS[1]})"
+            rewrite("git -C /x grep -n foo | head", GF).unwrap(),
+            "/opt/hook/gf --git --cmd git -- -C /x grep -n foo | head"
         );
     }
 
@@ -297,7 +358,7 @@ mod tests {
     fn env_prefix_is_stepped_over() {
         assert_eq!(
             rewrite("LC_ALL=C grep -rn foo src", GF).unwrap(),
-            "LC_ALL=C grep -rn foo src | /opt/hook/gf; (exit ${PIPESTATUS[0]})"
+            "LC_ALL=C /opt/hook/gf --cmd grep -- -rn foo src"
         );
     }
 
@@ -305,16 +366,15 @@ mod tests {
     fn folds_each_segment_of_a_chain() {
         assert_eq!(
             rewrite("cd /x && grep -rn foo .", GF).unwrap(),
-            "cd /x && { grep -rn foo . | /opt/hook/gf; (exit ${PIPESTATUS[0]}); }"
+            "cd /x && /opt/hook/gf --cmd grep -- -rn foo ."
         );
         assert_eq!(
             rewrite("grep -rn a src | head -5; ls src", GF).unwrap(),
-            "grep -rn a src | /opt/hook/gf | head -5 ; ls src"
+            "/opt/hook/gf --cmd grep -- -rn a src | head -5 ; ls src"
         );
         assert_eq!(
             rewrite("grep -rn a x; grep -rn b y", GF).unwrap(),
-            "{ grep -rn a x | /opt/hook/gf; (exit ${PIPESTATUS[0]}); } ; \
-             { grep -rn b y | /opt/hook/gf; (exit ${PIPESTATUS[0]}); }"
+            "/opt/hook/gf --cmd grep -- -rn a x ; /opt/hook/gf --cmd grep -- -rn b y"
         );
     }
 
@@ -324,7 +384,7 @@ mod tests {
     fn an_unfoldable_segment_costs_only_itself() {
         assert_eq!(
             rewrite("ls -l /x; grep -rn b y", GF).unwrap(),
-            "ls -l /x ; { grep -rn b y | /opt/hook/gf; (exit ${PIPESTATUS[0]}); }"
+            "ls -l /x ; /opt/hook/gf --cmd grep -- -rn b y"
         );
         assert_eq!(rewrite("grep -rn a x > out; grep -rn b y", GF), None);
     }
@@ -336,7 +396,7 @@ mod tests {
     fn a_bare_assignment_is_vouched_for() {
         assert_eq!(
             rewrite("A=1 B=2; grep -rn foo src", GF).unwrap(),
-            "A=1 B=2 ; { grep -rn foo src | /opt/hook/gf; (exit ${PIPESTATUS[0]}); }"
+            "A=1 B=2 ; /opt/hook/gf --cmd grep -- -rn foo src"
         );
         for cmd in [
             "C=/x > out; grep -rn foo /x",
@@ -396,12 +456,12 @@ mod tests {
                 "rg -n -o x /x | sort -u -t: -k3 | /opt/hook/gf | head -20",
             ),
             (
-                "grep -rn foo . | sort -t : -k 2,2n --reverse | uniq -d",
-                "grep -rn foo . | sort -t : -k 2,2n --reverse | uniq -d | /opt/hook/gf",
+                "grep -rn foo . | sort -t : -k 2,2n --reverse | uniq -d | head",
+                "grep -rn foo . | sort -t : -k 2,2n --reverse | uniq -d | /opt/hook/gf | head",
             ),
             (
-                "grep -rn foo . | sort | grep -v bar",
-                "grep -rn foo . | sort | grep -v bar | /opt/hook/gf",
+                "grep -rn foo . | sort | grep -v bar | head",
+                "grep -rn foo . | sort | grep -v bar | /opt/hook/gf | head",
             ),
         ] {
             assert!(
@@ -425,21 +485,21 @@ mod tests {
         }
     }
 
-    /// Merging stderr neither writes stdout to a file nor hides anything, so it
-    /// only means gf sees the error lines too — and passes them through.
+    /// A stderr redirect neither writes stdout to a file nor hides anything; under
+    /// gf it applies to gf, which reports the search's errors on its own stderr.
     #[test]
     fn a_stderr_redirect_still_folds() {
         assert_eq!(
             rewrite("grep -rn foo . 2>&1 | head", GF).unwrap(),
-            "grep -rn foo . 2>&1 | /opt/hook/gf | head"
+            "/opt/hook/gf --cmd grep -- -rn foo . 2>&1 | head"
         );
         assert_eq!(
             rewrite("rg -n foo src 2>&1", GF).unwrap(),
-            "rg -n foo src 2>&1 | /opt/hook/gf; (exit ${PIPESTATUS[0]})"
+            "/opt/hook/gf --cmd rg -- -n foo src 2>&1"
         );
         assert_eq!(
             rewrite("grep -rn foo . 2>errs.log | head", GF).unwrap(),
-            "grep -rn foo . 2>errs.log | /opt/hook/gf | head"
+            "/opt/hook/gf --cmd grep -- -rn foo . 2>errs.log | head"
         );
     }
 
