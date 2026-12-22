@@ -483,24 +483,24 @@ const CASES: &[(&str, Verdict<&str>)] = &[
     ("wg pubkey < $HOME/.ssh/wg.key", Deny),
     ("sed -i '/old/d' $HOME/.ssh/authorized_keys", Pass),
     ("wc -l $HOME/.ssh/authorized_keys", Pass),
-    ("rg -n uri -A2 $HOME/.config/fsa-secrets.yaml", Deny),
+    ("rg -n uri -A2 $HOME/.config/fsa-credentials.yaml", Deny),
     (
-        "yq '.eido.uri' $HOME/.config/fsa-secrets.yaml | head -1",
+        "yq '.eido.uri' $HOME/.config/fsa-credentials.yaml | head -1",
         Deny,
     ),
     (
-        "URI=$(yq -r '.eido.uri' $HOME/.config/fsa-secrets.yaml)",
+        "URI=$(yq -r '.eido.uri' $HOME/.config/fsa-credentials.yaml)",
         Pass,
     ),
     (
-        "mongosh --quiet \"$(yq -r '.uri' $HOME/.config/fsa-secrets.yaml)\" --eval 'db.x.count()'",
+        "mongosh --quiet \"$(yq -r '.uri' $HOME/.config/fsa-credentials.yaml)\" --eval 'db.x.count()'",
         Pass,
     ),
     // A jq filter names a field, not a file; the path beside one is still read.
     ("printf '{}' | jq -r '.[]?|.key'", Pass),
-    ("jq -r '.key' $HOME/.config/fsa-secrets.yaml", Deny),
+    ("jq -r '.key' $HOME/.config/fsa-credentials.yaml", Deny),
     ("cat -n src/checks/secret_paths.rs", Pass),
-    ("cat -n $HOME/.config/fsa-secrets.yaml.sample", Pass),
+    ("cat -n $HOME/.config/fsa-credentials.yaml.sample", Pass),
     ("cat -n $HOME/puppet/data/secrets.eyaml", Pass),
     // A search's pattern is not a path, and `git log` prints commits.
     ("git log --oneline -8 -- $HOME/.ssh/id_rsa", Allow),

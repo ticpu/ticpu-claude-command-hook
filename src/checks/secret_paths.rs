@@ -45,7 +45,7 @@
 //! creating it is not itself refused.
 //!
 //! Not caught: a recursive search rooted at a directory that merely contains
-//! one, a `Grep` `glob` (a repo-wide `*secret*` is ordinary), a value captured
+//! one, a `Grep` `glob` (a repo-wide `*password*` is ordinary), a value captured
 //! and later echoed, a path printed into a consumer that then reads it, and a
 //! quoted argument holding a space.
 
@@ -58,7 +58,7 @@ use crate::input::HookInput;
 use crate::output::HookOutput;
 
 /// Words that make a file name say what it holds.
-const SECRET_WORDS: &[&str] = &["secret", "credential", "passwd", "password"];
+const SECRET_WORDS: &[&str] = &["credential", "passwd", "password"];
 
 /// Names that carry no such word and hold credentials anyway.
 const SECRET_NAMES: &[&str] = &[
@@ -609,7 +609,7 @@ fn secret_path(token: &str, cwd: &str) -> Option<String> {
 }
 
 /// The file is committed, so whatever it holds is already in a history the
-/// transcript cannot spend twice — a checked-in `secrets.yaml` is a template, an
+/// transcript cannot spend twice — a checked-in `credentials.yaml` is a template, an
 /// eyaml block or a value that needed rotating the day it landed. The watch is for
 /// the credentials living on this box outside any repo. Only the wording rules give
 /// way: a `.ssh` inside a repo is still a key directory.
@@ -761,6 +761,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/secret-paths-fixtures");
         fs::create_dir_all(dir.join("src")).unwrap();
         for name in [
+            "fsa-credentials.yaml",
             "fsa-secrets.yaml",
             ".env",
             ".env.example",
@@ -787,7 +788,7 @@ mod tests {
     fn committed_fixtures() -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/secret-paths-tracked");
         fs::create_dir_all(dir.join(".ssh")).unwrap();
-        fs::write(dir.join("secrets.yaml"), "x\n").unwrap();
+        fs::write(dir.join("credentials.yaml"), "x\n").unwrap();
         fs::write(dir.join(".ssh/id_rsa"), "x\n").unwrap();
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -798,7 +799,7 @@ mod tests {
             assert!(status.success(), "git {args:?}");
         };
         git(&["init", "-q"]);
-        git(&["add", "--", "secrets.yaml", ".ssh/id_rsa"]);
+        git(&["add", "--", "credentials.yaml", ".ssh/id_rsa"]);
         dir
     }
 
@@ -806,7 +807,7 @@ mod tests {
     fn a_committed_credential_name_reads_normally() {
         let dir = committed_fixtures();
         let cwd = dir.to_string_lossy();
-        assert!(printed_path("cat secrets.yaml", &cwd).is_none());
+        assert!(printed_path("cat credentials.yaml", &cwd).is_none());
         // The directory rule does not give way to tracking.
         assert!(printed_path("cat .ssh/id_rsa", &cwd).is_some());
     }
@@ -814,15 +815,15 @@ mod tests {
     #[test]
     fn printing_a_credential_file_is_refused() {
         for command in [
-            "cat fsa-secrets.yaml",
-            "rg -n 'uri' -A2 fsa-secrets.yaml",
-            "yq '.eido.uri' fsa-secrets.yaml",
+            "cat fsa-credentials.yaml",
+            "rg -n 'uri' -A2 fsa-credentials.yaml",
+            "yq '.eido.uri' fsa-credentials.yaml",
             "cat ~/.ssh/id_ed25519",
             "grep -rn key ~/.ssh/",
             "cat .env",
-            "ls -l && head -5 fsa-secrets.yaml",
-            "sed -n 's/.*uri: //p' fsa-secrets.yaml | head -1",
-            "echo \"$(cat fsa-secrets.yaml)\"",
+            "ls -l && head -5 fsa-credentials.yaml",
+            "sed -n 's/.*uri: //p' fsa-credentials.yaml | head -1",
+            "echo \"$(cat fsa-credentials.yaml)\"",
             // stdout sent back to a stream, or a `>` that is quoted text.
             "cat wg.key >&2",
             "cat wg.key 1>&2",
@@ -845,11 +846,11 @@ mod tests {
             "rg -f patterns.txt ~/.ssh/id_rsa",
             "git log -p -- ~/.ssh/id_rsa",
             "git log -L 1,5:$HOME/.ssh/id_rsa",
-            "psql <<EOF\nselect 1;\nEOF\ncat fsa-secrets.yaml",
+            "psql <<EOF\nselect 1;\nEOF\ncat fsa-credentials.yaml",
             // Only the filter is exempt; a path beside it is still read.
             "jq . .env",
-            "jq -r '.uri' fsa-secrets.yaml",
-            "jq -f query.jq fsa-secrets.yaml",
+            "jq -r '.uri' fsa-credentials.yaml",
+            "jq -f query.jq fsa-credentials.yaml",
         ] {
             assert!(denies(command), "should deny: {command}");
         }
@@ -858,10 +859,10 @@ mod tests {
     #[test]
     fn capturing_the_value_is_left_to_the_prompt() {
         for command in [
-            "URI=$(yq -r '.eido.uri' fsa-secrets.yaml)",
-            "export URI=$(yq -r '.eido.uri' fsa-secrets.yaml)",
-            "mongosh --quiet \"$(yq -r '.eido.uri' fsa-secrets.yaml)\" --eval 'db.x.count()'",
-            "PGPASSWORD=$(yq -r '.pg' fsa-secrets.yaml) psql -h db -c 'select 1'",
+            "URI=$(yq -r '.eido.uri' fsa-credentials.yaml)",
+            "export URI=$(yq -r '.eido.uri' fsa-credentials.yaml)",
+            "mongosh --quiet \"$(yq -r '.eido.uri' fsa-credentials.yaml)\" --eval 'db.x.count()'",
+            "PGPASSWORD=$(yq -r '.pg' fsa-credentials.yaml) psql -h db -c 'select 1'",
         ] {
             assert!(!denies(command), "should pass: {command}");
         }
@@ -899,6 +900,9 @@ mod tests {
             "rg --regexp='secrets/*' src",
             "git log --format=%s -- config/id_rsa*",
             "cat notes.md",
+            // A name saying "secret" is not taken for a credential on its wording.
+            "sed -e 's#secrets_file: .*#secrets_file: x#' notes.md",
+            "cat fsa-secrets.yaml",
             "git commit -m 'fix: read the secret from the env'",
             "git commit -F - <<'EOF'\nfix: stop reading .env\n\nA `.key` filter is not a path.\nEOF\n",
             // A jq filter is the argument the program does not open.
@@ -908,7 +912,7 @@ mod tests {
             "jq -r -- '.credentials' report.json",
             // stdout ends in a file, so what was read lands there.
             "wg pubkey < wg.key > wg.pub",
-            "cat fsa-secrets.yaml > /dev/shm/x",
+            "cat fsa-credentials.yaml > /dev/shm/x",
             "cat wg.key >> out 2>&1",
             "cat wg.key &> out",
             "cat wg.key > /dev/null",
@@ -937,8 +941,8 @@ mod tests {
     fn a_bare_word_is_a_pattern_until_it_names_a_file() {
         let cwd = fixtures();
         let cwd = cwd.to_string_lossy();
-        assert!(secret_path("secrets.yaml", &cwd).is_none());
-        assert!(secret_path("fsa-secrets.yaml", &cwd).is_some());
+        assert!(secret_path("credentials.yaml", &cwd).is_none());
+        assert!(secret_path("fsa-credentials.yaml", &cwd).is_some());
         // Nothing to stat: judged on its wording.
         assert!(secret_path("$HOME/.ssh/id_rsa", &cwd).is_some());
         assert!(secret_path("~/.ssh/*", &cwd).is_some());
@@ -947,7 +951,7 @@ mod tests {
     #[test]
     fn names_that_say_what_they_hold() {
         for name in [
-            "fsa-secrets.yaml",
+            "fsa-credentials.yaml",
             ".env",
             ".env.local",
             ".pgpass",
@@ -969,6 +973,8 @@ mod tests {
             "secrets.eyaml",
             "credentials.gpg",
             "secrets.txt",
+            "fsa-secrets.yaml",
+            "client_secret.json",
             "secret_paths.rs",
             "secrets.md",
             "keyring.go",
