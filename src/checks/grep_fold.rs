@@ -148,6 +148,7 @@ fn fold_segment(segment: &str, gf: &str) -> Option<String> {
     // a line filter, and its pattern can match the prefix gf would strip.
     let mut at = 0;
     let mut git = false;
+    let mut git_dirs = Vec::new();
     for (i, stage) in stages
         .iter()
         .enumerate()
@@ -168,7 +169,10 @@ fn fold_segment(segment: &str, gf: &str) -> Option<String> {
         {
             return None;
         }
-        git |= program == "git";
+        if program == "git" {
+            git = true;
+            git_dirs = searchers::git_dirs(&args);
+        }
         at = i + 1;
     }
     if !stages[at..]
@@ -187,7 +191,13 @@ fn fold_segment(segment: &str, gf: &str) -> Option<String> {
         Some(run) => run,
         // Piped, gf would hand back its own status instead of the search's.
         None if at == 0 || at == stages.len() => return None,
-        None => format!("{} | {gf}{flag}", stages[..at].join(" | ")),
+        None => {
+            let dirs: String = git_dirs
+                .iter()
+                .map(|dir| format!(" --dir {dir}"))
+                .collect();
+            format!("{} | {gf}{flag}{dirs}", stages[..at].join(" | "))
+        }
     };
     if at < stages.len() {
         return Some(format!("{head} | {}", stages[at..].join(" | ")));
@@ -379,6 +389,16 @@ mod tests {
             rewrite("git -C /x grep -n foo | head", GF).unwrap(),
             "/opt/hook/gf --git --cmd git -- -C /x grep -n foo | head"
         );
+    }
+
+    /// Piped, gf never sees the `-C` its paths are relative to.
+    #[test]
+    fn a_piped_git_grep_hands_gf_its_directory() {
+        assert_eq!(
+            rewrite("git -C /x -C y grep -n foo | sort | head", GF).unwrap(),
+            "git -C /x -C y grep -n foo | sort | /opt/hook/gf --git --dir /x --dir y | head"
+        );
+        assert_eq!(rewrite("git -C '/a b' grep -n foo | sort | head", GF), None);
     }
 
     #[test]

@@ -10,9 +10,10 @@
 //!
 //! Under `--git`, a candidate missing from disk may be `git grep`'s `<rev>:path`.
 //! It is split at its first colon and accepted only when `git cat-file` finds a
-//! blob there, the path resolved from the working directory as git grep prints
-//! it; the `<rev>:` part is then stripped and announced like a base. A rev with
-//! a colon of its own (`HEAD:dir`) is never split right and prints in full.
+//! blob there, the path resolved from git's working directory (`git -C`) as git
+//! grep prints it; the `<rev>:` part is then stripped and announced like a base.
+//! A rev with a colon of its own (`HEAD:dir`) is never split right and prints in
+//! full.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -20,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, LineWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 
 #[path = "../searchers.rs"]
@@ -37,6 +38,8 @@ once, and configured directory prefixes are removed from the paths shown.
   --strip PREFIX   drop PREFIX from paths (repeatable; also GF_STRIP, ':'-separated)
   --no-base        do not print the 'base: PREFIX' line announcing a strip
   --git            also fold git grep's REV:PATH, checked with git cat-file
+  --dir DIR        directory the paths on stdin are relative to (repeatable, as
+                   git -C); read from the child's own -C when gf runs git
   --cmd PROG       child to run instead of grep (also GF_CMD)
   --stdin          filter stdin even if arguments follow
   --               end gf options; everything after goes to the child
@@ -312,8 +315,11 @@ impl<F: FnMut(&[u8]) -> Option<usize>> Folder<F> {
 }
 
 /// The `Folder` lookup: on disk first, then in git when `--git` gave a `CatFile`.
-fn find(cand: &[u8], cat_file: Option<&mut CatFile>) -> Option<usize> {
-    if Path::new(OsStr::from_bytes(cand)).exists() {
+fn find(cand: &[u8], dir: &Path, cat_file: Option<&mut CatFile>) -> Option<usize> {
+    if dir
+        .join(OsStr::from_bytes(cand))
+        .exists()
+    {
         return Some(0);
     }
     cat_file?.lookup(cand)
@@ -334,6 +340,7 @@ fn split_rev(cand: &[u8]) -> Option<(&[u8], &[u8])> {
 /// failure is reported and every later lookup misses.
 #[derive(Default)]
 struct CatFile {
+    dir: PathBuf,
     pipe: Option<(ChildStdin, BufReader<ChildStdout>)>,
     failed: bool,
 }
@@ -362,6 +369,8 @@ impl CatFile {
             .is_none()
         {
             let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
                 .args(["cat-file", "--batch-check=%(objecttype)"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -506,6 +515,7 @@ struct Opts {
     strips: Vec<Vec<u8>>,
     show_base: bool,
     git: bool,
+    dir: PathBuf,
     cmd: OsString,
     stdin: bool,
     child_args: Vec<OsString>,
@@ -515,6 +525,7 @@ fn parse_args() -> Result<Option<Opts>, String> {
     let mut strips: Vec<Vec<u8>> = Vec::new();
     let mut show_base = true;
     let mut git = false;
+    let mut dir = PathBuf::new();
     let mut stdin = false;
     let mut cmd = env::var_os("GF_CMD").unwrap_or_else(|| OsString::from("grep"));
     let mut child_args = Vec::new();
@@ -541,17 +552,17 @@ fn parse_args() -> Result<Option<Opts>, String> {
             "--no-base" => show_base = false,
             "--git" => git = true,
             "--stdin" => stdin = true,
-            "--strip" | "--cmd" => {
+            "--strip" | "--cmd" | "--dir" => {
                 let value = match inline {
                     Some(v) => OsString::from(v),
                     None => args
                         .next()
                         .ok_or_else(|| format!("{name} requires an argument"))?,
                 };
-                if name == "--strip" {
-                    strips.push(with_slash(value.as_bytes()));
-                } else {
-                    cmd = value;
+                match name {
+                    "--strip" => strips.push(with_slash(value.as_bytes())),
+                    "--dir" => dir.push(value),
+                    _ => cmd = value,
                 }
             }
             "--" => {
@@ -587,6 +598,7 @@ fn parse_args() -> Result<Option<Opts>, String> {
         strips,
         show_base,
         git,
+        dir,
         cmd,
         stdin,
         child_args,
@@ -619,8 +631,9 @@ fn pump(
     }
 }
 
-/// An argument that is not UTF-8 cannot be checked, so it is refused.
-fn may_run(cmd: &OsStr, args: &[OsString]) -> Result<(), String> {
+/// The `-C` directories of the child when it may run. An argument that is not
+/// UTF-8 cannot be checked, so it is refused.
+fn may_run(cmd: &OsStr, args: &[OsString]) -> Result<PathBuf, String> {
     let unreadable = || "an argument is not UTF-8".to_string();
     let program = cmd
         .to_str()
@@ -630,7 +643,13 @@ fn may_run(cmd: &OsStr, args: &[OsString]) -> Result<(), String> {
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or_else(unreadable)?;
-    searchers::child_is_a_search(program, &args)
+    searchers::child_is_a_search(program, &args)?;
+    if program != "git" {
+        return Ok(PathBuf::new());
+    }
+    Ok(searchers::git_dirs(&args)
+        .into_iter()
+        .collect())
 }
 
 fn main() -> ExitCode {
@@ -643,11 +662,33 @@ fn main() -> ExitCode {
         }
     };
 
+    let run_child = !opts
+        .child_args
+        .is_empty()
+        && !opts.stdin;
+    let mut dir = opts.dir;
+    if run_child {
+        match may_run(&opts.cmd, &opts.child_args) {
+            Ok(child_dir) => dir.push(child_dir),
+            Err(why) => {
+                eprintln!(
+                    "gf: refusing to run {}: {why}",
+                    opts.cmd
+                        .to_string_lossy()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     let mut cat_file = opts
         .git
-        .then(CatFile::default);
+        .then(|| CatFile {
+            dir: dir.clone(),
+            ..CatFile::default()
+        });
     let mut folder = Folder::new(opts.strips, opts.show_base, |p: &[u8]| {
-        find(p, cat_file.as_mut())
+        find(p, &dir, cat_file.as_mut())
     });
     let stdout = io::stdout();
     let mut out: Box<dyn Write> = if stdout.is_terminal() {
@@ -656,18 +697,6 @@ fn main() -> ExitCode {
         Box::new(BufWriter::with_capacity(64 * 1024, stdout.lock()))
     };
 
-    let run_child = !opts
-        .child_args
-        .is_empty()
-        && !opts.stdin;
-    if let Some(Err(why)) = run_child.then(|| may_run(&opts.cmd, &opts.child_args)) {
-        eprintln!(
-            "gf: refusing to run {}: {why}",
-            opts.cmd
-                .to_string_lossy()
-        );
-        return ExitCode::from(2);
-    }
     let mut child = if run_child {
         match Command::new(&opts.cmd)
             .args(&opts.child_args)
@@ -1011,7 +1040,9 @@ mod tests {
 
     fn fold_git(lines: &[&str], git: bool) -> String {
         let mut cat_file = git.then(CatFile::default);
-        let mut folder = Folder::new(Vec::new(), true, |p: &[u8]| find(p, cat_file.as_mut()));
+        let mut folder = Folder::new(Vec::new(), true, |p: &[u8]| {
+            find(p, Path::new(""), cat_file.as_mut())
+        });
         let mut out = Vec::new();
         for line in lines {
             folder

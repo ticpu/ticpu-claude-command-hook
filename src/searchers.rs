@@ -70,6 +70,20 @@ fn git_grep_args<'a, 'b>(args: &'b [&'a str]) -> Result<&'b [&'a str], String> {
     Err("git without grep".to_string())
 }
 
+/// The `-C` values ahead of git's subcommand, each relative to the one before it.
+pub fn git_dirs<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut dirs = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "-C" => dirs.extend(args.next()),
+            global if global.starts_with('-') => {}
+            _ => break,
+        }
+    }
+    dirs
+}
+
 /// `git grep -nO` opens the matches in a pager as surely as `-O` does.
 fn is_git_open_cluster(program: &str, arg: &str) -> bool {
     program == "git" && arg.starts_with('-') && !arg.starts_with("--") && arg.contains('O')

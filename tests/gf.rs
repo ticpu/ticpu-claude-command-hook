@@ -1,7 +1,8 @@
 //! Runs the real gf: settings.json allows any gf call, so what gf agrees to run is
 //! the permission boundary.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 fn gf(args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_gf"))
@@ -54,4 +55,49 @@ fn a_search_runs_and_keeps_its_status() {
         "Cargo.toml",
     ]);
     assert_eq!(code, Some(1));
+}
+
+/// `git -C` prints paths relative to its directory, not to gf's.
+#[test]
+fn git_dash_c_paths_fold() {
+    for (rev, base) in [(None, ""), (Some("HEAD"), "base: HEAD:\n")] {
+        let mut args = vec!["--git", "--cmd", "git", "--"];
+        args.extend(["-C", "src", "-C", "checks", "grep", "-n", "^use "]);
+        args.extend(rev);
+        args.extend(["--", "grep_fold.rs"]);
+        let (code, stdout, stderr) = gf(&args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(
+            stdout.starts_with(&format!("{base}grep_fold.rs:")),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout
+                .matches("grep_fold.rs")
+                .count(),
+            1,
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn piped_paths_resolve_from_dir() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gf"))
+        .args(["--git", "--dir", "src", "--dir", "checks"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("gf runs");
+    child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(b"shell.rs:1:a\nshell.rs:2:b\n")
+        .expect("gf reads stdin");
+    let out = child
+        .wait_with_output()
+        .expect("gf exits");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "shell.rs:1:a\n:2:b\n");
 }
